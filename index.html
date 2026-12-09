@@ -782,7 +782,7 @@
       isSyncing = false;
       if (successCount > 0) {
         showToast('<i class="fa-solid fa-cloud-arrow-up"></i> Synced ' + successCount + ' operation(s)!', 3000);
-        await refreshAllViewsFromCloud();
+        if (activeView) await renderTable(activeView);
       }
     }
 
@@ -874,14 +874,23 @@
       });
     }
 
+    var cbzLoaded = false;
+    var cbzLoadingPromise = null;
     async function loadCBZZip() {
+      if (cbzLoaded) return;
+      if (cbzLoadingPromise) return cbzLoadingPromise;
+      cbzLoadingPromise = (async function () {
       try {
         const response = await fetch(CBZ_ZIP_URL);
         if (!response.ok) return;
         const zipBlob = await response.blob();
         const zipFile = new File([zipBlob], 'CBZ.zip', { type: 'application/zip' });
         await processZipFile(zipFile);
+        cbzLoaded = true;
       } catch (error) { console.error("Error loading CBZ.zip:", error); }
+      })();
+      try { await cbzLoadingPromise; }
+      finally { cbzLoadingPromise = null; }
     }
 
     async function processZipFile(file) {
@@ -983,7 +992,9 @@
 
     window.addEventListener('online', function () {
       isOnline = true; showToast('<i class="fa-solid fa-wifi"></i> Back online!', 2000);
-      syncOfflineQueue().then(function () { refreshAllViewsFromCloud(); });
+      syncOfflineQueue().then(function () {
+        if (activeView) renderTable(activeView);
+      });
     });
     window.addEventListener('offline', function () {
       isOnline = false; showToast('<i class="fa-solid fa-wifi-slash"></i> Offline - using cached data', 3000);
@@ -1082,14 +1093,9 @@
         var cached = getCachedView(key);
         if (cached) viewDataCache[key] = cached;
       });
-      updateBadges(); refreshAllViewsFromCloud();
+      updateBadges();
       downloadQR.append(document.getElementById('qr-hidden-container'));
       previewQR.append(document.getElementById('qr-overlay'));
-      loadCBZZip();
-      pollTimer = setInterval(function () {
-        if (!isOnline) return;
-        refreshAllViewsFromCloud();
-      }, 15000);
     }
 
     function updateBadges() {
@@ -2093,6 +2099,7 @@
     });
 
     async function openDetail(view, id, doc) {
+      await loadCBZZip();
       currentDetailId = id; currentDetailView = view; detailImages.innerHTML = '';
       // Make sure popup is closed when (re)opening detail
       closeImagePopup();
@@ -2275,6 +2282,7 @@
       uploadOverlay.classList.add('active');
       
       try {
+        await loadCBZZip();
         var doc = viewDataCache[currentDetailView][currentDetailId];
         var newQrData = `Church: Hamerenoh\nChristian Name: ${cName}\nFirst Name: ${fName}\nLast Name: ${lName}\nPhone: ${phone}\nGender: ${gender}`;
         
