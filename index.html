@@ -915,16 +915,16 @@
       if (cbzLoaded) return;
       if (cbzLoadingPromise) return cbzLoadingPromise;
       cbzLoadingPromise = (async function () {
-      try {
-        const response = await fetch(CBZ_ZIP_URL);
-        if (!response.ok) return;
+        const response = await fetch(CBZ_ZIP_URL, { cache: 'no-store' });
+        if (!response.ok) throw new Error('CBZ.zip could not be loaded (HTTP ' + response.status + ')');
         const zipBlob = await response.blob();
         const zipFile = new File([zipBlob], 'CBZ.zip', { type: 'application/zip' });
         await processZipFile(zipFile);
+        if (!qrBgImageUrl) throw new Error('Background template image was not found inside CBZ.zip');
         cbzLoaded = true;
-      } catch (error) { console.error("Error loading CBZ.zip:", error); }
       })();
       try { await cbzLoadingPromise; }
+      catch (error) { console.error("Error loading CBZ.zip:", error); throw error; }
       finally { cbzLoadingPromise = null; }
     }
 
@@ -963,9 +963,20 @@
         if (backgroundFile) {
           const bgData = await backgroundFile.async('blob');
           qrBgImageUrl = URL.createObjectURL(bgData);
-          document.getElementById('qr-background-image').src = qrBgImageUrl;
+          const bgElement = document.getElementById('qr-background-image');
+          bgElement.src = qrBgImageUrl;
+          if (typeof bgElement.decode === 'function') {
+            await bgElement.decode();
+          } else {
+            await new Promise((resolve, reject) => {
+              bgElement.onload = resolve;
+              bgElement.onerror = () => reject(new Error('Background template image failed to decode'));
+            });
+          }
+        } else {
+          throw new Error('No background template image found in CBZ.zip');
         }
-      } catch (error) { console.error("Error processing:", error); }
+      } catch (error) { console.error("Error processing CBZ.zip:", error); throw error; }
     }
 
     var currentUser = null, activeView = null, selectMode = false;
@@ -1207,7 +1218,19 @@
       openSaveOverlay();
     });
 
-    function openSaveOverlay() {
+    async function openSaveOverlay() {
+      // Load and fully decode the ID template before allowing a new student to be saved.
+      try {
+        if (!qrBgImageUrl || !cbzLoaded) await loadCBZZip();
+        const templateImage = document.getElementById('qr-background-image');
+        if (!qrBgImageUrl || !templateImage || !templateImage.complete || !templateImage.naturalWidth) {
+          throw new Error('ID template image is not ready');
+        }
+      } catch (error) {
+        console.error('Cannot open student registration without the ID template:', error);
+        showToast('<i class="fa-solid fa-triangle-exclamation"></i> ID Template could not load. Check that CBZ.zip is beside this HTML file.', 3500);
+        return;
+      }
       christianNameInput.value = ''; firstNameInput.value = ''; lastNameInput.value = ''; phoneInput.value = '';
       document.querySelectorAll('input[name="gender"]').forEach(function(el) { el.checked = false; });
       targetClass = null;
