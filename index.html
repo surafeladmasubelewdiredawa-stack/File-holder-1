@@ -609,19 +609,25 @@
       }
     }
 
+    function touchesYouthView(path) { return String(path || '').split('/')[0] === 'view4'; }
+
     async function restPush(path, data) {
       if (!isOnline) { queueOffline({ type: 'push', path: path, data: data }); return { offline: true }; }
       try {
         var res = await fetch(restUrl(path), { method: 'POST', body: JSON.stringify(data) });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        return await res.json();
+        var result = await res.json();
+        if (touchesYouthView(path)) { invalidateViewCache('view4'); queueYouthRosterMirrorSync(); }
+        return result;
       } catch (e) { queueOffline({ type: 'push', path: path, data: data }); return { offline: true }; }
     }
 
     async function restSet(path, data) {
       if (!isOnline) { queueOffline({ type: 'set', path: path, data: data }); return { offline: true }; }
       try {
-        await fetch(restUrl(path), { method: 'PUT', body: JSON.stringify(data) });
+        var res = await fetch(restUrl(path), { method: 'PUT', body: JSON.stringify(data) });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (touchesYouthView(path)) { invalidateViewCache('view4'); queueYouthRosterMirrorSync(); }
         return { success: true };
       } catch (e) { queueOffline({ type: 'set', path: path, data: data }); return { offline: true }; }
     }
@@ -629,7 +635,9 @@
     async function restDelete(path) {
       if (!isOnline) { queueOffline({ type: 'delete', path: path }); return { offline: true }; }
       try {
-        await fetch(restUrl(path), { method: 'DELETE' });
+        var res = await fetch(restUrl(path), { method: 'DELETE' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (touchesYouthView(path)) { invalidateViewCache('view4'); queueYouthRosterMirrorSync(); }
         return { success: true };
       } catch (e) { queueOffline({ type: 'delete', path: path }); return { offline: true }; }
     }
@@ -637,7 +645,9 @@
     async function restPatch(updates) {
       if (!isOnline) { queueOffline({ type: 'patch', updates: updates }); return { offline: true }; }
       try {
-        await fetch(restUrl(''), { method: 'PATCH', body: JSON.stringify(updates) });
+        var res = await fetch(restUrl(''), { method: 'PATCH', body: JSON.stringify(updates) });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (Object.keys(updates || {}).some(function (path) { return touchesYouthView(path); })) { invalidateViewCache('view4'); queueYouthRosterMirrorSync(); }
         return { success: true };
       } catch (e) { queueOffline({ type: 'patch', updates: updates }); return { offline: true }; }
     }
@@ -727,7 +737,7 @@
         idbMemoryCache[view] = data;
         idbPut(view, data);
         // Also keep a tiny marker in localStorage (size only) so we know cache exists
-        try { localStorage.setItem('cache_meta_' + view, JSON.stringify({ ts: Date.now(), count: data ? Object.keys(data).length : 0 })); } catch (e) {}
+        try { localStorage.setItem('cache_meta_' + view, JSON.stringify({ ts: Date.now(), count: data ? Object.keys(data).length : 0, stale: false })); } catch (e) {}
       } catch (e) {}
     }
 
@@ -737,6 +747,23 @@
       if (idbMemoryCache[view]) return idbMemoryCache[view];
       if (viewDataCache[view]) return viewDataCache[view];
       return null;
+    }
+
+    // Keep cached student data indefinitely. It is refreshed only when this
+    // app detects a real change (register/edit/delete/move), not because time passed.
+    // This prevents repeated downloads of large Base64 ID photos on every day/app open.
+    function isViewCacheFresh(view) {
+      try {
+        var meta = JSON.parse(localStorage.getItem('cache_meta_' + view) || '{}');
+        return !!getCachedView(view) && meta.stale !== true;
+      } catch (e) { return !!getCachedView(view); }
+    }
+    function invalidateViewCache(view) {
+      try {
+        var meta = JSON.parse(localStorage.getItem('cache_meta_' + view) || '{}');
+        meta.stale = true;
+        localStorage.setItem('cache_meta_' + view, JSON.stringify(meta));
+      } catch (e) {}
     }
 
     // Async: load a view's cached data from IndexedDB into memory mirror
@@ -754,13 +781,18 @@
     }
 
     async function smartFetchView(view) {
-      if (!isOnline) return getCachedView(view) || null;
+      var cached = getCachedView(view);
+      if (!isOnline) return cached || null;
+      // Fresh cache is enough for normal app/table opening; avoid repeated full
+      // Firebase downloads of records containing large Base64 photos.
+      if (cached && isViewCacheFresh(view)) return cached;
       try {
         var cloudData = await fetch(restUrl(view)).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
         var cleaned = cloudData || {};
         cacheView(view, cleaned); viewDataCache[view] = cleaned;
+        if (view === 'view4') queueYouthRosterMirrorSync();
         return cleaned;
-      } catch (e) { return getCachedView(view) || null; }
+      } catch (e) { return cached || null; }
     }
 
     var isSyncing = false;
@@ -776,7 +808,10 @@
           else if (item.type === 'delete') { var res = await fetch(restUrl(item.path), { method: 'DELETE' }); ok = res.ok; }
           else if (item.type === 'patch') { var res = await fetch(restUrl(''), { method: 'PATCH', body: JSON.stringify(item.updates) }); ok = res.ok; }
         } catch (e) { ok = false; }
-        if (ok) { successCount++; } else { failedItems.push(item); }
+        if (ok) {
+          successCount++;
+          if ((item.path && touchesYouthView(item.path)) || (item.type === 'patch' && Object.keys(item.updates || {}).some(function (path) { return touchesYouthView(path); }))) invalidateViewCache('view4');
+        } else { failedItems.push(item); }
       }
       if (failedItems.length === 0) clearOfflineQueue(); else localStorage.setItem('offlineQueue', JSON.stringify(failedItems));
       isSyncing = false;
@@ -966,6 +1001,47 @@
     var authCallback = null, pollTimer = null, stream = null;
     var viewDataCache = {};
 
+    // Keep a small, separate roster for the Sunday attendance app.
+    // Only the youth category (view4) is copied; QR images and personal photos are excluded.
+    var youthRosterMirrorTimer = null;
+    function queueYouthRosterMirrorSync() {
+      if (!isOnline) return;
+      clearTimeout(youthRosterMirrorTimer);
+      youthRosterMirrorTimer = setTimeout(syncYouthRosterMirror, 700);
+    }
+    async function syncYouthRosterMirror() {
+      if (!isOnline) return;
+      try {
+        var youthData = getCachedView('view4');
+        // Do not download the whole photo-heavy student category just to build
+        // the Sunday roster during startup. It will sync after view4 is loaded.
+        if (!youthData) return;
+        if (!isViewCacheFresh('view4')) youthData = await smartFetchView('view4');
+        if (!youthData || typeof youthData !== 'object') return;
+        var roster = {};
+        Object.keys(youthData).forEach(function (id) {
+          var doc = youthData[id];
+          if (!doc || !doc.user) return;
+          var fullName = String(doc.user).trim();
+          var nameParts = fullName.split(/\\s+/);
+          roster[id] = {
+            id: String(id),
+            fullName: fullName,
+            firstName: nameParts.shift() || '',
+            lastName: nameParts.join(' '),
+            christName: doc.name || '',
+            phone: doc.phone || '',
+            gender: doc.gender || '',
+            birthday: doc.birthday || null,
+            timestamp: doc.timestamp || null
+          };
+        });
+        await restSet('youthRoster', roster);
+      } catch (e) {
+        console.warn('Sunday youth roster mirror will retry:', e);
+      }
+    }
+
     var loginOverlay = document.getElementById('loginOverlay'),
       mainContainer = document.getElementById('mainContainer'),
       loginBtn = document.getElementById('loginBtn'), loginPass = document.getElementById('loginPass'),
@@ -994,6 +1070,7 @@
       isOnline = true; showToast('<i class="fa-solid fa-wifi"></i> Back online!', 2000);
       syncOfflineQueue().then(function () {
         if (activeView) renderTable(activeView);
+        queueYouthRosterMirrorSync();
       });
     });
     window.addEventListener('offline', function () {
@@ -1094,6 +1171,7 @@
         if (cached) viewDataCache[key] = cached;
       });
       updateBadges();
+      if (getCachedView('view4')) queueYouthRosterMirrorSync();
       downloadQR.append(document.getElementById('qr-hidden-container'));
       previewQR.append(document.getElementById('qr-overlay'));
     }
