@@ -1013,10 +1013,12 @@
       if (!isOnline) return;
       try {
         var youthData = getCachedView('view4');
-        // Do not download the whole photo-heavy student category just to build
-        // the Sunday roster during startup. It will sync after view4 is loaded.
-        if (!youthData) return;
-        if (!isViewCacheFresh('view4')) youthData = await smartFetchView('view4');
+        // Use the persistent cache whenever possible to avoid downloading large
+        // ID photos. On first use only, load view4 once so the initial roster
+        // can be created even when this phone has no local cache yet.
+        if (!youthData || !isViewCacheFresh('view4')) {
+          youthData = await smartFetchView('view4');
+        }
         if (!youthData || typeof youthData !== 'object') return;
         var roster = {};
         Object.keys(youthData).forEach(function (id) {
@@ -1171,7 +1173,9 @@
         if (cached) viewDataCache[key] = cached;
       });
       updateBadges();
-      if (getCachedView('view4')) queueYouthRosterMirrorSync();
+      // Always attempt the initial youth roster mirror. If a cache exists it
+      // is used without a download; otherwise view4 is fetched once online.
+      queueYouthRosterMirrorSync();
       downloadQR.append(document.getElementById('qr-hidden-container'));
       previewQR.append(document.getElementById('qr-overlay'));
     }
