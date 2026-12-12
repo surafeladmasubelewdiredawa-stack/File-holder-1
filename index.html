@@ -1206,11 +1206,16 @@
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     }
 
-    // Always require the password on a fresh app launch; offline verification uses the cached hash.
-
+    // Keep the current login active across reloads/app restarts.
+    // The password is requested again only after the user presses Logout.
     loginBtn.addEventListener('click', handleLogin);
     loginPass.addEventListener('keyup', function (e) { if (e.key === 'Enter') handleLogin(); });
     logoutBtn.addEventListener('click', logout);
+
+    // Restore the unlocked state on this device until explicit Logout.
+    if (localStorage.getItem('loggedIn') === 'true') {
+      loginSuccess();
+    }
 
     function requireAuth(cb) {
       authCallback = cb; authPass.value = ''; authError.textContent = '';
