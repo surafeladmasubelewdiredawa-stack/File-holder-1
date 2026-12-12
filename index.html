@@ -653,12 +653,58 @@
     }
 
     function queueOffline(item) {
-      var q = JSON.parse(localStorage.getItem('offlineQueue') || '[]');
-      item.t = Date.now(); q.push(item);
-      localStorage.setItem('offlineQueue', JSON.stringify(q));
+      item.t = Date.now();
+      item.id = item.id || ('q_' + Date.now() + '_' + Math.random().toString(36).slice(2));
+      // IndexedDB is the durable queue (large images can exceed localStorage limits).
+      try {
+        if (idb) {
+          var tx = idb.transaction(IDB_QUEUE_STORE, 'readwrite');
+          tx.objectStore(IDB_QUEUE_STORE).put(item);
+          tx.onerror = tx.onabort = function() {
+            try {
+              var fallback = JSON.parse(localStorage.getItem('offlineQueue') || '[]');
+              fallback.push(item); localStorage.setItem('offlineQueue', JSON.stringify(fallback));
+            } catch (e) { console.error('Offline queue storage failed:', e); }
+          };
+          return;
+        }
+      } catch (e) {}
+      try {
+        var q = JSON.parse(localStorage.getItem('offlineQueue') || '[]');
+        q.push(item); localStorage.setItem('offlineQueue', JSON.stringify(q));
+      } catch (e) { console.error('Could not persist offline operation:', e); }
     }
-    function getOfflineQueue() { return JSON.parse(localStorage.getItem('offlineQueue') || '[]'); }
-    function clearOfflineQueue() { localStorage.removeItem('offlineQueue'); }
+    async function getOfflineQueue() {
+      var q = [];
+      try { q = JSON.parse(localStorage.getItem('offlineQueue') || '[]'); } catch (e) {}
+      if (idb) {
+        try {
+          var stored = await new Promise(function(resolve) {
+            var tx = idb.transaction(IDB_QUEUE_STORE, 'readonly');
+            var req = tx.objectStore(IDB_QUEUE_STORE).getAll();
+            req.onsuccess = function() { resolve(req.result || []); };
+            req.onerror = function() { resolve([]); };
+          });
+          var seen = new Set(q.map(function(x) { return x.id; }));
+          stored.forEach(function(x) { if (!seen.has(x.id)) q.push(x); });
+        } catch (e) {}
+      }
+      return q.sort(function(a,b) { return (a.t || 0) - (b.t || 0); });
+    }
+    async function saveOfflineQueue(items) {
+      try { localStorage.setItem('offlineQueue', JSON.stringify(items.filter(function(x) { return !x.id || !idb; }))); } catch (e) {}
+      if (idb) {
+        try {
+          await new Promise(function(resolve) {
+            var tx = idb.transaction(IDB_QUEUE_STORE, 'readwrite');
+            var store = tx.objectStore(IDB_QUEUE_STORE); store.clear();
+            items.forEach(function(item) { if (item.id) store.put(item); });
+            tx.oncomplete = resolve; tx.onerror = resolve;
+          });
+        } catch (e) {}
+      }
+    }
+    async function clearOfflineQueue() { await saveOfflineQueue([]); }
 
     /* ===== INDEXEDDB OFFLINE PERSISTENCE =====
        Replaces localStorage caching for view data. localStorage is too small
@@ -666,8 +712,9 @@
        of MB. This makes data survive APK reopen even when offline. */
     var idb = null;
     var IDB_NAME = 'hamerenoh_students_db';
-    var IDB_VERSION = 1;
+    var IDB_VERSION = 2;
     var IDB_STORE = 'view_cache';
+    var IDB_QUEUE_STORE = 'offline_queue';
 
     function openIDB() {
       return new Promise(function (resolve) {
@@ -678,6 +725,9 @@
             var db = e.target.result;
             if (!db.objectStoreNames.contains(IDB_STORE)) {
               db.createObjectStore(IDB_STORE, { keyPath: 'view' });
+            }
+            if (!db.objectStoreNames.contains(IDB_QUEUE_STORE)) {
+              db.createObjectStore(IDB_QUEUE_STORE, { keyPath: 'id' });
             }
           };
           req.onsuccess = function (e) { idb = e.target.result; resolve(idb); };
@@ -798,7 +848,7 @@
     var isSyncing = false;
     async function syncOfflineQueue() {
       if (isSyncing || !isOnline) return;
-      var q = getOfflineQueue(); if (!q.length) return;
+      var q = await getOfflineQueue(); if (!q.length) return;
       isSyncing = true; var successCount = 0; var failedItems = [];
       for (var i = 0; i < q.length; i++) {
         var item = q[i]; var ok = false;
@@ -813,7 +863,7 @@
           if ((item.path && touchesYouthView(item.path)) || (item.type === 'patch' && Object.keys(item.updates || {}).some(function (path) { return touchesYouthView(path); }))) invalidateViewCache('view4');
         } else { failedItems.push(item); }
       }
-      if (failedItems.length === 0) clearOfflineQueue(); else localStorage.setItem('offlineQueue', JSON.stringify(failedItems));
+      if (failedItems.length === 0) await clearOfflineQueue(); else await saveOfflineQueue(failedItems);
       isSyncing = false;
       if (successCount > 0) {
         showToast('<i class="fa-solid fa-cloud-arrow-up"></i> Synced ' + successCount + ' operation(s)!', 3000);
@@ -2744,6 +2794,14 @@
     }
     if (!navigator.onLine) {
       showToast('<i class="fa-solid fa-wifi-slash"></i> Offline - using cached data', 3000);
+    }
+    // Install the offline app shell so the app can reopen without a connection.
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function (err) {
+          console.warn('Offline service worker registration failed:', err);
+        });
+      });
     }
   </script>
 </body>
