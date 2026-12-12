@@ -1158,26 +1158,38 @@
       return [...new Uint8Array(buf)].map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
     }
 
+    var LOCAL_PASSWORD_HASH_KEY = 'fh_offline_password_hash_v1';
     async function handleLogin() {
       var pass = loginPass.value;
       if (!pass) { loginError.textContent = 'Password is required'; return; }
-      loginBtn.disabled = true; loginBtn.innerHTML = '<span class="spinner"></span> Logging in...'; loginError.textContent = '';
+      loginBtn.disabled = true; loginBtn.innerHTML = '<span class="spinner"></span> Checking...'; loginError.textContent = '';
       try {
         var hashed = await hashPassword(pass);
-        var stored = await restGet('_config/password');
-        if (stored === null) { await restSet('_config', { password: hashed }); loginSuccess(); }
-        else if (stored === hashed) { loginSuccess(); }
-        else { loginError.textContent = 'Wrong password!'; }
+        if (navigator.onLine) {
+          var stored = await restGet('_config/password');
+          if (stored === null) { await restSet('_config', { password: hashed }); }
+          else if (stored !== hashed) { loginError.textContent = 'Wrong password!'; return; }
+          // Store only a password verifier, never the plain password, for offline unlock.
+          localStorage.setItem(LOCAL_PASSWORD_HASH_KEY, hashed);
+          loginSuccess();
+        } else {
+          var cachedHash = localStorage.getItem(LOCAL_PASSWORD_HASH_KEY);
+          if (cachedHash && cachedHash === hashed) loginSuccess();
+          else loginError.textContent = cachedHash ? 'Wrong password!' : 'Connect to internet and log in once to enable offline password access.';
+        }
       } catch (e) {
-        if (localStorage.getItem('authPersist') === 'true') { loginSuccess(); }
-        else { loginError.textContent = 'Connection error - try again'; }
+        var cachedHash = localStorage.getItem(LOCAL_PASSWORD_HASH_KEY);
+        var enteredHash = await hashPassword(pass);
+        if (cachedHash && cachedHash === enteredHash) loginSuccess();
+        else loginError.textContent = cachedHash ? 'Wrong password!' : 'Connection error - connect once to enable offline access';
+      } finally {
+        loginBtn.disabled = false; loginBtn.innerHTML = 'Login';
       }
-      loginBtn.disabled = false; loginBtn.innerHTML = 'Login';
     }
 
     function loginSuccess() {
       currentUser = 'fileholder@gmail.com';
-      localStorage.setItem('authPersist', 'true');
+      localStorage.removeItem('authPersist');
       localStorage.setItem('loggedIn', 'true');
       loginOverlay.classList.add('hidden'); mainContainer.classList.remove('hidden');
       logoutBtn.classList.remove('hidden'); loginPass.value = ''; loginError.textContent = '';
@@ -1194,9 +1206,7 @@
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     }
 
-    if (localStorage.getItem('authPersist') === 'true') {
-      loginSuccess();
-    }
+    // Always require the password on a fresh app launch; offline verification uses the cached hash.
 
     loginBtn.addEventListener('click', handleLogin);
     loginPass.addEventListener('keyup', function (e) { if (e.key === 'Enter') handleLogin(); });
@@ -1213,10 +1223,21 @@
       authBtn.disabled = true; authBtn.innerHTML = '<span class="spinner"></span> Checking...';
       try {
         var hashed = await hashPassword(pass);
-        var stored = await restGet('_config/password');
-        if (stored === hashed) { authOverlay.classList.remove('active'); if (authCallback) authCallback(); }
-        else { authError.textContent = 'Wrong password!'; }
-      } catch (e) { authError.textContent = 'Connection error'; }
+        if (navigator.onLine) {
+          var stored = await restGet('_config/password');
+          if (stored === hashed) {
+            localStorage.setItem(LOCAL_PASSWORD_HASH_KEY, hashed);
+            authOverlay.classList.remove('active'); if (authCallback) authCallback();
+          } else { authError.textContent = 'Wrong password!'; }
+        } else if (localStorage.getItem(LOCAL_PASSWORD_HASH_KEY) === hashed) {
+          authOverlay.classList.remove('active'); if (authCallback) authCallback();
+        } else { authError.textContent = 'Wrong password or offline password not cached'; }
+      } catch (e) {
+        var offlineHash = await hashPassword(pass);
+        if (localStorage.getItem(LOCAL_PASSWORD_HASH_KEY) === offlineHash) {
+          authOverlay.classList.remove('active'); if (authCallback) authCallback();
+        } else { authError.textContent = 'Connection error'; }
+      }
       authBtn.disabled = false; authBtn.innerHTML = 'Confirm';
     });
     authCancel.addEventListener('click', function () {
