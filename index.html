@@ -838,7 +838,7 @@
       // realtime stream below keeps an already-open view current afterwards.
       if (!forceRefresh && cached && isViewCacheFresh(view)) return cached;
       try {
-        var response = await fetch(restUrl(view), { cache: 'no-store' });
+        var response = await fetch(restUrl(view), { cache: 'no-store', headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' } });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         var cloudData = await response.json();
         var cleaned = cloudData || {};
@@ -1184,7 +1184,10 @@
 
     window.addEventListener('online', function () {
       isOnline = true; showToast('<i class="fa-solid fa-wifi"></i> Back online!', 2000);
-      syncOfflineQueue().then(function () {
+      syncOfflineQueue().then(async function () {
+        // Once pending offline changes are uploaded, download every category
+        // from Firebase so this device receives changes made on other devices.
+        await refreshAllViewsFromCloud();
         if (activeView) renderTable(activeView);
         queueYouthRosterMirrorSync();
       });
@@ -1314,9 +1317,18 @@
         if (cached) viewDataCache[key] = cached;
       });
       updateBadges();
-      // Always attempt the initial youth roster mirror. If a cache exists it
-      // is used without a download; otherwise view4 is fetched once online.
-      queueYouthRosterMirrorSync();
+      // Fetch ALL four categories from Firebase on startup. Local IndexedDB
+      // is only an offline fallback; it must not hide records created on
+      // another device. This also refreshes all category badges.
+      if (isOnline) {
+        refreshAllViewsFromCloud().then(function () {
+          updateBadges();
+          if (activeView) renderTable(activeView);
+          queueYouthRosterMirrorSync();
+        });
+      } else {
+        queueYouthRosterMirrorSync();
+      }
       downloadQR.append(document.getElementById('qr-hidden-container'));
       previewQR.append(document.getElementById('qr-overlay'));
     }
