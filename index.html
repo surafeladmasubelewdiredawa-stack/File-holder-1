@@ -830,19 +830,72 @@
       await Promise.all(views.map(function (v) { return loadCachedView(v); }));
     }
 
-    async function smartFetchView(view) {
+    async function smartFetchView(view, forceRefresh) {
       var cached = getCachedView(view);
       if (!isOnline) return cached || null;
-      // Fresh cache is enough for normal app/table opening; avoid repeated full
-      // Firebase downloads of records containing large Base64 photos.
-      if (cached && isViewCacheFresh(view)) return cached;
+      // A cache from this device cannot prove that another device has not
+      // registered/edited/deleted a student. Refresh when opening a view; the
+      // realtime stream below keeps an already-open view current afterwards.
+      if (!forceRefresh && cached && isViewCacheFresh(view)) return cached;
       try {
-        var cloudData = await fetch(restUrl(view)).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+        var response = await fetch(restUrl(view), { cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        var cloudData = await response.json();
         var cleaned = cloudData || {};
         cacheView(view, cleaned); viewDataCache[view] = cleaned;
         if (view === 'view4') queueYouthRosterMirrorSync();
         return cleaned;
-      } catch (e) { return cached || null; }
+      } catch (e) { console.warn('Cloud refresh failed for ' + view + '; using local cache:', e); return cached || null; }
+    }
+
+    // Realtime updates let other devices see registrations, edits, moves and
+    // deletions without refreshing the page. Only the currently opened view
+    // uses a stream, keeping network usage modest.
+    var activeViewStream = null;
+    function stopActiveViewStream() {
+      if (activeViewStream) { try { activeViewStream.close(); } catch (e) {} }
+      activeViewStream = null;
+    }
+    function applyViewStreamPath(view, path, value) {
+      var data = getCachedView(view) || {};
+      var parts = String(path || '/').split('/').filter(Boolean);
+      if (!parts.length) data = value && typeof value === 'object' ? value : {};
+      else {
+        var node = data;
+        for (var i = 0; i < parts.length - 1; i++) {
+          if (!node[parts[i]] || typeof node[parts[i]] !== 'object') node[parts[i]] = {};
+          node = node[parts[i]];
+        }
+        if (value === null) delete node[parts[parts.length - 1]];
+        else node[parts[parts.length - 1]] = value;
+      }
+      cacheView(view, data);
+      viewDataCache[view] = data;
+      updateBadges();
+      if (activeView === view) renderTableRows(view, data);
+      if (view === 'view4') queueYouthRosterMirrorSync();
+    }
+    function startActiveViewStream(view) {
+      stopActiveViewStream();
+      if (!isOnline || !('EventSource' in window)) return;
+      try {
+        var source = new EventSource(restUrl(view));
+        activeViewStream = source;
+        ['put', 'patch'].forEach(function (eventName) {
+          source.addEventListener(eventName, function (event) {
+            try {
+              var message = JSON.parse(event.data || '{}');
+              var basePath = message.path || '/';
+              if (eventName === 'put') applyViewStreamPath(view, basePath, message.data);
+              else Object.keys(message.data || {}).forEach(function (childPath) {
+                var fullPath = (basePath === '/' ? '' : basePath) + '/' + childPath;
+                applyViewStreamPath(view, fullPath, message.data[childPath]);
+              });
+            } catch (e) { console.warn('Realtime student update could not be applied:', e); }
+          });
+        });
+        source.onerror = function () { console.warn('Realtime stream disconnected for ' + view + '; browser will retry.'); };
+      } catch (e) { console.warn('Realtime stream could not start for ' + view + ':', e); }
     }
 
     var isSyncing = false;
@@ -877,7 +930,7 @@
         var view = views[v];
         var oldCache = viewDataCache[view] || {};
         var oldKeys = Object.keys(oldCache);
-        var freshData = await smartFetchView(view);
+        var freshData = await smartFetchView(view, true);
         var newKeys = freshData ? Object.keys(freshData) : [];
         if (oldKeys.length !== newKeys.length) { changed = true; }
         else { for (var k = 0; k < oldKeys.length; k++) { if (!freshData || !freshData[oldKeys[k]]) { changed = true; break; } } }
@@ -1078,7 +1131,7 @@
         // ID photos. On first use only, load view4 once so the initial roster
         // can be created even when this phone has no local cache yet.
         if (!youthData || !isViewCacheFresh('view4')) {
-          youthData = await smartFetchView('view4');
+          youthData = await smartFetchView('view4', true);
         }
         if (!youthData || typeof youthData !== 'object') return;
         var roster = {};
@@ -1086,7 +1139,7 @@
           var doc = youthData[id];
           if (!doc || !doc.user) return;
           var fullName = String(doc.user).trim();
-          var nameParts = fullName.split(/\\s+/);
+          var nameParts = fullName.split(/\s+/);
           roster[id] = {
             id: String(id),
             fullName: fullName,
@@ -1204,6 +1257,7 @@
       mainContainer.classList.add('hidden'); logoutBtn.classList.add('hidden');
       loginOverlay.classList.remove('hidden');
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      stopActiveViewStream();
     }
 
     // Keep the current login active across reloads/app restarts.
@@ -1714,6 +1768,7 @@
 
     function openTable(view) {
       activeView = view; selectMode = false; selectedIds.clear(); exitSelectMode();
+      startActiveViewStream(view);
       var info = viewMap[view];
       tableCountIcon.textContent = '0'; tableCountIcon.style.background = info.color;
       tableTitle.classList.remove('hidden'); selectBar.classList.remove('visible');
@@ -1749,7 +1804,7 @@
     async function renderTable(view) {
       var cached = viewDataCache[view];
       if (cached) { renderTableRows(view, cached); }
-      var freshData = await smartFetchView(view);
+      var freshData = await smartFetchView(view, true);
       if (freshData) { renderTableRows(view, freshData); }
     }
 
